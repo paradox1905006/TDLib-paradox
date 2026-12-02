@@ -1,0 +1,19 @@
+# JitPack does NOT compile TDLib (it would time out).
+# It downloads the prebuilt tdlib.aar from the GitHub Release matching the tag
+# and installs it into its local Maven repo as com.github.USERNAME:REPO:TAG.
+jdk:
+  - openjdk17
+install:
+  - |
+    set -e
+    OWNER="${GROUP#com.github.}"
+    URL="https://github.com/${OWNER}/${ARTIFACT}/releases/download/${VERSION}/tdlib.aar"
+    echo "Downloading $URL"
+    curl -fL --retry 5 -o tdlib.aar "$URL"
+    mvn -B install:install-file \
+      -Dfile=tdlib.aar \
+      -DgroupId="$GROUP" \
+      -DartifactId="$ARTIFACT" \
+      -Dversion="$VERSION" \
+      -Dpackaging=aar \
+      -DgeneratePom=true

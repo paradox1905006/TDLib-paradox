@@ -1,0 +1,9 @@
+.gradle/
+build/
+local.properties
+.idea/
+*.iml
+td/
+tdlib.aar
+tdlib/src/main/java/org/
+tdlib/src/main/jniLibs/*/
