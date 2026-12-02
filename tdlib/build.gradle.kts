@@ -32,6 +32,11 @@ android {
     }
 }
 
+dependencies {
+    // TdApi.java uses androidx.annotation.IntDef in its public API.
+    api("androidx.annotation:annotation:1.9.1")
+}
+
 publishing {
     publications {
         register<MavenPublication>("release") {
