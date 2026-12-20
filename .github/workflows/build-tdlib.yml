@@ -1,8 +1,13 @@
 name: Build TDLib Android AAR
 
 on:
+  # Check upstream tdlib/td once a day (03:17 UTC)
+  schedule:
+    - cron: '17 3 * * *'
+  # Same as before: pushing a tag triggers a build
   push:
     tags: ['*']
+  # Manual run
   workflow_dispatch:
     inputs:
       td_ref:
@@ -10,36 +15,97 @@ on:
         required: false
         default: 'master'
       release_tag:
-        description: 'Release tag to create/update (e.g. 1.8.0)'
-        required: true
-        default: '1.0.0'
+        description: 'Release tag to create/update (empty = auto from TDLib version)'
+        required: false
+        default: ''
+      ndk_version:
+        description: 'Force a specific NDK version (empty = use fallback list)'
+        required: false
+        default: ''
 
 permissions:
   contents: write
 
+concurrency:
+  group: tdlib-build
+  cancel-in-progress: false
+
 env:
-  ANDROID_NDK_VERSION: '23.2.8568313'
+  # Tried in order; if one fails, the next is used. Add new NDK versions here.
+  # A repo variable named NDK_CANDIDATES (Settings > Variables) overrides this list.
+  ANDROID_NDK_CANDIDATES: ${{ vars.NDK_CANDIDATES || '23.2.8568313 27.2.12479018 26.3.11579264 25.2.9519653' }}
   ANDROID_STL: 'c++_static'
   TDLIB_INTERFACE: 'Java'
 
 jobs:
+  # ---------------------------------------------------------------
+  # 1) Check whether upstream has a new version
+  # ---------------------------------------------------------------
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      should_build: ${{ steps.decide.outputs.should_build }}
+      tag: ${{ steps.decide.outputs.tag }}
+      td_sha: ${{ steps.decide.outputs.td_sha }}
+      td_version: ${{ steps.decide.outputs.td_version }}
+    steps:
+      - name: Decide whether to build
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          IN_REF: ${{ github.event.inputs.td_ref }}
+          IN_TAG: ${{ github.event.inputs.release_tag }}
+        run: |
+          set -euo pipefail
+
+          REF="${IN_REF:-master}"
+          [ "$EVENT" = "schedule" ] && REF="master"
+          [ "$EVENT" = "push" ] && REF="master"
+
+          git clone --quiet --filter=blob:none --no-checkout https://github.com/tdlib/td.git td-check
+          cd td-check
+          SHA=$(git rev-parse --verify -q "origin/${REF}^{commit}" || git rev-parse --verify "${REF}^{commit}")
+          VERSION=$(git show "${SHA}:CMakeLists.txt" | grep -m1 -oP 'project\(TDLib VERSION \K[0-9]+\.[0-9]+\.[0-9]+')
+          echo "Upstream ref=$REF sha=$SHA version=$VERSION"
+
+          SHOULD_BUILD=true
+          if [ "$EVENT" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${IN_TAG}" ]; then
+            TAG="${IN_TAG}"
+          else
+            TAG="${VERSION}"
+            # Scheduled run or manual run without a tag: skip if the release already exists
+            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "Release $TAG already exists - nothing to do."
+              SHOULD_BUILD=false
+            fi
+          fi
+
+          {
+            echo "should_build=$SHOULD_BUILD"
+            echo "tag=$TAG"
+            echo "td_sha=$SHA"
+            echo "td_version=$VERSION"
+          } >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------
+  # 2) Build + Release + JitPack trigger
+  # ---------------------------------------------------------------
   build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 300
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      TD_SHA: ${{ needs.check.outputs.td_sha }}
+      TD_VERSION: ${{ needs.check.outputs.td_version }}
     steps:
       - name: Checkout this repository
         uses: actions/checkout@v4
-
-      - name: Resolve tag
-        id: tag
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ github.event.inputs.release_tag }}" >> "$GITHUB_OUTPUT"
-            echo "td_ref=${{ github.event.inputs.td_ref }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-            echo "td_ref=master" >> "$GITHUB_OUTPUT"
-          fi
 
       - name: Free disk space
         run: |
@@ -61,16 +127,35 @@ jobs:
       - name: Clone official TDLib
         run: |
           git clone https://github.com/tdlib/td.git td
-          cd td && git checkout "${{ steps.tag.outputs.td_ref }}" && git log -1 --oneline
+          cd td && git checkout "$TD_SHA" && git log -1 --oneline
 
-      - name: Build TDLib with official Android scripts
+      - name: Build TDLib with official Android scripts (NDK fallback)
         working-directory: td/example/android
+        env:
+          FORCE_NDK: ${{ github.event.inputs.ndk_version }}
         run: |
-          ./check-environment.sh
-          ./fetch-sdk.sh "$PWD/SDK" "$ANDROID_NDK_VERSION"
-          ./build-openssl.sh "$PWD/SDK" "$ANDROID_NDK_VERSION" "$PWD/openssl"
-          ./build-tdlib.sh "$PWD/SDK" "$ANDROID_NDK_VERSION" "$PWD/openssl" "$ANDROID_STL" "$TDLIB_INTERFACE"
-          ls -la tdlib tdlib/libs || true
+          set -uo pipefail
+          CANDIDATES="${FORCE_NDK:-$ANDROID_NDK_CANDIDATES}"
+          ./check-environment.sh || true
+          for NDK in $CANDIDATES; do
+            echo "::group::Trying NDK $NDK"
+            # Clean up leftovers from the previous attempt
+            git -C "$GITHUB_WORKSPACE/td" clean -fdxq example/android
+            if ( set -e
+                 ./fetch-sdk.sh "$PWD/SDK" "$NDK"
+                 ./build-openssl.sh "$PWD/SDK" "$NDK" "$PWD/openssl"
+                 ./build-tdlib.sh "$PWD/SDK" "$NDK" "$PWD/openssl" "$ANDROID_STL" "$TDLIB_INTERFACE" ); then
+              echo "NDK_USED=$NDK" >> "$GITHUB_ENV"
+              echo "::endgroup::"
+              echo "Build OK with NDK $NDK"
+              ls -la tdlib tdlib/libs || true
+              exit 0
+            fi
+            echo "::endgroup::"
+            echo "::warning::NDK $NDK failed, trying next"
+          done
+          echo "::error::All NDK candidates failed"
+          exit 1
 
       - name: Copy Java sources and native libs into the library module
         run: |
@@ -94,7 +179,7 @@ jobs:
           ANDROID_SDK_ROOT: ${{ github.workspace }}/td/example/android/SDK
         run: |
           echo "sdk.dir=$ANDROID_HOME" > local.properties
-          gradle :tdlib:assembleRelease --no-daemon -PVERSION_NAME="${{ steps.tag.outputs.tag }}"
+          gradle :tdlib:assembleRelease --no-daemon -PVERSION_NAME="$TAG"
           cp tdlib/build/outputs/aar/tdlib-release.aar tdlib.aar
           ls -la tdlib.aar
 
@@ -107,8 +192,27 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.tag.outputs.tag }}
-          name: TDLib Android ${{ steps.tag.outputs.tag }}
+          tag_name: ${{ env.TAG }}
+          name: TDLib Android ${{ env.TAG }}
+          body: |
+            Auto-built from official [tdlib/td](https://github.com/tdlib/td)
+            - TDLib version: `${{ env.TD_VERSION }}`
+            - NDK: `${{ env.NDK_USED }}`
+            - Upstream commit: [`${{ env.TD_SHA }}`](https://github.com/tdlib/td/commit/${{ env.TD_SHA }})
           files: tdlib.aar
           fail_on_unmatched_files: true
-          
+
+      # After the release is published, ask JitPack to build it
+      - name: Trigger JitPack build
+        continue-on-error: true
+        run: |
+          OWNER="${GITHUB_REPOSITORY%/*}"
+          REPO="${GITHUB_REPOSITORY#*/}"
+          URL="https://jitpack.io/com/github/${OWNER}/${REPO}/${TAG}/${REPO}-${TAG}.pom"
+          for i in $(seq 1 10); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -L "$URL" || true)
+            echo "try $i -> HTTP $code"
+            [ "$code" = "200" ] && exit 0
+            sleep 30
+          done
+          echo "JitPack is not ready yet; check https://jitpack.io/#${OWNER}/${REPO}"
