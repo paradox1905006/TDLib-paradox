@@ -48,6 +48,6 @@ Client client = Client.create(object -> { /* updates */ }, null, null);
 - Change NDK version / STL in the `env:` block of the workflow if needed.
 
 ## Auto-update
-`.github/workflows/build-tdlib.yml` প্রতিদিন upstream `tdlib/td` চেক করে। নতুন TDLib version এলে নিজে থেকে build → GitHub Release → JitPack trigger করে।
-- NDK fallback list: repo variable `NDK_CANDIDATES` দিয়ে বদলানো যায় (space দিয়ে আলাদা, প্রথমটা আগে try হয়)।
-- Manual run: Actions → *Build TDLib Android AAR* → *Run workflow* (`release_tag` খালি রাখলে auto)।
+`.github/workflows/build-tdlib.yml` daily upstream `tdlib/td` check।  If a New TDLib version releases it automatic build → GitHub Release → hit JitPack trigger
+- NDK fallback list: repo variable 
+- Manual run: Actions → *Build TDLib Android AAR* → *Run workflow* 
